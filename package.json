@@ -1,0 +1,35 @@
+{
+  "name": "omp-t3-bridge",
+  "private": true,
+  "version": "1.8.0",
+  "description": "Local stdio bridge between the T3 Code Pi provider and Oh My Pi (OMP)",
+  "main": "src/proxy.js",
+  "bin": {
+    "omp-t3": "bin/omp-t3"
+  },
+  "type": "commonjs",
+  "scripts": {
+    "test": "node --require ./test/isolated-env.js --test --test-concurrency=1 test/*.test.js",
+    "build:windows": "node scripts/windows-launcher.js",
+    "smoke:windows": "node scripts/smoke-windows.js",
+    "check": "node ./bin/omp-t3 --check",
+    "smoke:policy": "node scripts/smoke-subagent-policy.js"
+  },
+  "keywords": [
+    "t3code",
+    "t3",
+    "oh-my-pi",
+    "omp",
+    "rpc",
+    "shim",
+    "translator"
+  ],
+  "contributors": ["hash (upstream omp-t3)"],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "parse5": "7.3.0"
+  }
+}

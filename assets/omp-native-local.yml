@@ -1,0 +1,22 @@
+# 默认加载标准版配置。仅在 OMPT3_EDITION=lite 时跳过。
+# 使用当前配置档的 Mnemopi 本地数据库，按项目区分记忆。
+# 不自动提取或注入记忆。显式工具调用仍能读写记忆和受管技能。
+memory:
+  backend: mnemopi
+mnemopi:
+  scoping: per-project
+  noEmbeddings: true
+  llmMode: none
+  autoRetain: false
+  autoRecall: false
+autolearn:
+  enabled: true
+  autoContinue: false
+
+# 检查点仅作用于本轮模型上下文。新上下文功能由 OMP 标为实验性。
+checkpoint:
+  enabled: true
+compaction:
+  experimentalContextManagement: true
+astGrep:
+  enabled: true

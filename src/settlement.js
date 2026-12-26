@@ -1,0 +1,385 @@
+'use strict';
+
+const { parseFrame } = require('./frames.js');
+
+/**
+ * Tracks turn lifecycle state and harmonizes settlement between OMP and T3 Code.
+ */
+class SettlementTracker {
+  constructor() {
+    this.lastPromptStatus = null;
+    // Manual compact in flight: T3 sent {"type":"compact"} and omp's RPC
+    // handler awaits the whole compaction and answers with a single response
+    // record - it never emits auto_compaction_start/end for manual compaction.
+    this.pendingManualCompact = false;
+    // Outcome remembered from omp's manual_compaction_end frame. Current omp
+    // releases wrap a manual /compact in manual_compaction_start/end frames
+    // T3 has no concept of: both are consumed here, and the remembered end
+    // outcome orders the synthesized pair. Cleared when the compact completes
+    // or a new request arrives, so it never leaks into the next compaction.
+    this.manualCompactSkipped = false;
+    this.manualCompactAborted = false;
+    this.manualCompactErrorMessage = null;
+    // Held auto_compaction_start line awaiting its end frame (skipped-pair
+    // suppression - see handleDownstreamFrame).
+    this.bufferedCompactionStart = null;
+    // Agent activity cycle tracking. omp emits agent_start/agent_end around
+    // every model cycle (prompt turn, steered reply, background-wake reply),
+    // but only follows agent_end with session_settled when NOTHING can wake
+    // the session again (prompt_result.sessionSettled === true). While
+    // background jobs or detached subagents are pending, omp withholds
+    // session_settled until that work drains - which can be minutes or
+    // never (long-lived dev servers). The T3 run must MIRROR the omp
+    // session: it stays open across the pause, the wake cycle streams into
+    // it, and the translated session_settled finalizes it. agent_end is
+    // therefore never a settle point on its own - only an abort is (T3
+    // finalizes interrupted turns on agent_settled, and no session_settled
+    // follows an abort while work stays pending).
+    this.cycleActive = false;
+    // True once an agent_start was observed for the current upstream turn.
+    // Gates the prompt_result fallback settle so turns that ran real cycles
+    // settle exactly once, from session_settled.
+    this.sawCycleThisTurn = false;
+    this.settledThisCycle = false;
+    // True between an upstream abort command and the settle synthesized for
+    // it, so the synthesized settle reports aborted:true.
+    this.sawAbort = false;
+    // Hold-open observers. Invoked whenever a frame proves
+    // settlement is withheld because async work is pending. The proxy wires
+    // these to the notice channel; both are optional so standalone tracker
+    // use (tests) stays silent.
+    this.onHoldOpen = null;
+    this.pendingSubagents = null;
+    // Interrupt observer: fired synchronously inside the upstream abort
+    // branch, BEFORE any settle synthesis is returned to the proxy. The
+    // proxy uses it to terminalize tracked subagents for T3 and to cancel
+    // omp-side children while the T3 turn is still active (after
+    // agent_settled the Pi adapter drops every frame).
+    this.onAbort = null;
+  }
+
+  /**
+   * Build hold-open info for the notice channel. The subagent count is
+   * supplied by the proxy (SubagentBridge.pendingCount) and is authoritative
+   * only when at least one live unfinished subagent is tracked — omp exposes
+   * background jobs as a boolean, never counts.
+   * @returns {{ pendingSubagents: number, countAuthoritative: boolean }}
+   */
+  holdInfo() {
+    const count = typeof this.pendingSubagents === 'function' ? this.pendingSubagents() : 0;
+    return { pendingSubagents: count, countAuthoritative: count > 0 };
+  }
+
+  /** Fires the hold-open observer when one is wired. */
+  tickHoldOpen() {
+    if (typeof this.onHoldOpen === 'function') this.onHoldOpen(this.holdInfo());
+  }
+
+  /**
+   * Inspects upstream frames (T3 Code -> OMP) to anticipate aborts or new prompts.
+   * @param {string} line Raw incoming line
+   * @returns {{ emit?: string } | null} emit: synthesized downstream line(s)
+   *   the proxy must write to T3 Code (compaction_start for manual compacts).
+   */
+  handleUpstreamFrame(line, frame = parseFrame(line)) {
+    if (frame.type === 'compact') {
+      // T3 renders compaction UI solely from compaction_start/compaction_end
+      // events and ignores a success:true compact response, so synthesize the
+      // start card now; handleDownstreamFrame synthesizes the end card when
+      // omp answers.
+      this.pendingManualCompact = true;
+      // A fresh request starts a clean compaction: drop any outcome
+      // remembered from a compact whose response never arrived.
+      this.manualCompactSkipped = false;
+      this.manualCompactAborted = false;
+      this.manualCompactErrorMessage = null;
+      return {
+        emit: JSON.stringify({
+          type: 'compaction_start',
+          reason: 'user_requested',
+          action: 'manual'
+        }) + '\n'
+      };
+    }
+    if (frame.type === 'prompt' && !this.cycleActive) {
+      this.lastPromptStatus = null;
+      this.sawCycleThisTurn = false;
+      this.settledThisCycle = false;
+      this.sawAbort = false;
+    } else if (frame.type === 'abort' || frame.type === 'abort_and_prompt') {
+      this.lastPromptStatus = 'aborted';
+      this.sawAbort = true;
+      // The abort can strand a buffered auto_compaction_start (its end frame
+      // never arrives): drop it so it cannot pair with a later turn's end.
+      this.bufferedCompactionStart = null;
+      // Subagent stop translation must land while T3's turn is still
+      // active: the hook writes terminal subagent updates to T3 and
+      // cancel_subagent requests to omp before the settle below.
+      if (typeof this.onAbort === 'function') this.onAbort();
+      // Idle abort: no agent cycle is open (background work pending, session
+      // paused), so no agent_end will follow to synthesize the settle from -
+      // and omp withholds session_settled while the work stays pending.
+      // Emit the terminal now so T3 finalizes the interrupted turn instead
+      // of waiting forever. omp keeps the pending work alive for the
+      // session; the later wake cycle is adopted as a continuation.
+      if (!this.cycleActive) {
+        this.settledThisCycle = true;
+        return {
+          emit: JSON.stringify({ type: 'agent_settled', aborted: true }) + '\n'
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Completes the synthesized manual-compaction event pair: when omp's
+   * `command:"compact"` response crosses downstream, emit a Pi-contract
+   * `compaction_end` around it. The response itself is always forwarded
+   * (T3 matches it to clear its in-flight flag and schedule its settle probe).
+   * A remembered manual_compaction_end outcome (current omp) picks the order
+   * and shape: a skipped compaction closes AFTER the response line with the
+   * skip reason as result.summary — T3 renders a result-less compaction_end
+   * as failed, and marks the whole turn failed on the failed response only
+   * when no compaction is active, so the start card must still be open when
+   * the response arrives. An aborted compaction closes BEFORE the response
+   * as aborted. Without a remembered outcome (older omp, or an end frame
+   * with neither flag) the end closes before the response exactly as before.
+   * @param {string} line Raw line emitted by OMP
+   * @returns {{ handled: boolean, suppress?: boolean, emit?: string }}
+   */
+  handleManualCompactResponse(line, frame) {
+    this.pendingManualCompact = false;
+    // Snapshot and clear the remembered manual_compaction_end outcome: it
+    // describes this compact alone and must not leak into the next one.
+    const skipped = this.manualCompactSkipped;
+    const aborted = this.manualCompactAborted;
+    const rememberedError = this.manualCompactErrorMessage;
+    this.manualCompactSkipped = false;
+    this.manualCompactAborted = false;
+    this.manualCompactErrorMessage = null;
+
+    const responseError = typeof frame.error === 'string' && frame.error;
+    if (skipped) {
+      // Benign skip (e.g. "Nothing to compact (session too small)"): hand
+      // T3 a completed card whose summary states why nothing was compacted.
+      const end = {
+        type: 'compaction_end',
+        aborted: false,
+        willRetry: false,
+        result: {
+          summary: responseError || rememberedError || 'Context compacted.'
+        }
+      };
+      return { handled: true, emit: line + '\n' + JSON.stringify(end) + '\n' };
+    }
+    if (aborted) {
+      // The compaction was aborted: close the card as aborted BEFORE the
+      // response line (T3 renders the stopped card), response still forwarded.
+      const end = { type: 'compaction_end', aborted: true, willRetry: false };
+      return { handled: true, emit: JSON.stringify(end) + '\n' + line + '\n' };
+    }
+
+    const end = { type: 'compaction_end', aborted: false, willRetry: false };
+    if (frame.success === false) {
+      end.errorMessage = responseError || 'omp context compaction failed.';
+    } else {
+      const { summary, tokensBefore } = frame.data ?? {};
+      end.result = { summary: (typeof summary === 'string' && summary) || 'Context compacted.' };
+      if (typeof tokensBefore === 'number' && tokensBefore >= 0) {
+        end.result.tokensBefore = Math.floor(tokensBefore);
+      }
+    }
+    return { handled: true, emit: JSON.stringify(end) + '\n' + line + '\n' };
+  }
+
+  /**
+   * Inspects downstream frames (OMP -> T3 Code) for settlement events.
+   * @param {string} line Raw line emitted by OMP
+   * @returns {{ handled: boolean, suppress?: boolean, emit?: string }}
+   */
+  handleDownstreamFrame(line, frame = parseFrame(line)) {
+    // Complete a synthesized manual-compaction pair when omp answers compact
+    if (this.pendingManualCompact && frame.type === 'response' && frame.command === 'compact') {
+      return this.handleManualCompactResponse(line, frame);
+    }
+
+    // Current omp releases wrap a manual /compact in explicit lifecycle frames.
+    // Both are omp-only vocabulary T3 never asked for, so a frame of either type
+    // is consumed here. While a manual compact is pending, the end frame's
+    // outcome is remembered for handleManualCompactResponse, which orders the
+    // synthesized compaction_end around omp's compact response.
+    if (frame.type === 'manual_compaction_start' || frame.type === 'manual_compaction_end') {
+      if (frame.type === 'manual_compaction_end' && this.pendingManualCompact) {
+        this.manualCompactSkipped = frame.skipped === true;
+        this.manualCompactAborted = frame.aborted === true;
+        this.manualCompactErrorMessage = typeof frame.errorMessage === 'string' && frame.errorMessage
+          ? frame.errorMessage
+          : null;
+      }
+      return { handled: true, suppress: true };
+    }
+
+    // Agent cycle boundaries. Top-level type comparison (never substring):
+    // subagent_event payload events embed {"type":"agent_end"} for CHILD
+    // sessions, and those frames must still reach the subagent bridge.
+    if (frame.type === 'agent_start' || frame.type === 'agent_end') {
+      if (frame.type === 'agent_start') {
+        this.cycleActive = true;
+        this.sawCycleThisTurn = true;
+        this.settledThisCycle = false;
+        this.sawAbort = false;
+        // A new cycle means the previous turn ended without compaction
+        // completing: a still-buffered auto_compaction_start has lost its
+        // end frame, so drop it instead of pairing it with the next end.
+        this.bufferedCompactionStart = null;
+        return { handled: false };
+      }
+      if (frame.type === 'agent_end' && this.cycleActive) {
+        this.cycleActive = false;
+        if (this.sawAbort) {
+          // The abort finalized this cycle: T3 finalizes interrupted turns
+          // on agent_settled, and no session_settled follows while pending
+          // work remains, so synthesize the terminal now. Forward agent_end
+          // untouched (byte-passthrough invariant), then append it.
+          // sawAbort only (never lastPromptStatus): the abort flag is set by
+          // this cycle's upstream abort frame and cleared by the next
+          // agent_start - lastPromptStatus belongs to the previous turn and
+          // must not turn a later wake cycle into a spurious aborted settle.
+          this.settledThisCycle = true;
+          return {
+            handled: true,
+            suppress: false,
+            emit:
+              line + '\n' +
+              JSON.stringify({ type: 'agent_settled', aborted: true }) + '\n'
+          };
+        }
+        // Normal cycle end. Do NOT settle here: while background work is
+        // pending, omp withholds session_settled and the wake cycle that
+        // delivers the results must stream into this still-active T3 run.
+        // The session_settled translation below is the single settle point
+        // once omp reports the session drained.
+        return { handled: false };
+      }
+      return { handled: false };
+    }
+
+    // Local-only slash commands (e.g. /context, /stats) complete with the
+    // response itself carrying data.agentInvoked:false; no prompt_result and
+    // no session_settled ever follow, and T3's own command-only settle probe
+    // is suppressed once the turn has rendered output. Synthesize the
+    // terminal agent_settled here; forward the original response untouched.
+    if (frame.type === 'response' && frame.command === 'prompt' &&
+        frame.success === true && frame.data?.agentInvoked === false) {
+      if (!this.cycleActive) this.settledThisCycle = true;
+      return {
+        handled: true,
+        suppress: false,
+        emit:
+          line + '\n' +
+          JSON.stringify({ type: 'agent_settled', aborted: this.lastPromptStatus === 'aborted' }) + '\n'
+      };
+    }
+
+    // Check for prompt_result
+    if (frame.type === 'prompt_result') {
+      const { status, sessionSettled: parsedSessionSettled } = frame;
+      const agentInvoked = frame.agentInvoked === true;
+      if (status) this.lastPromptStatus = status;
+      // Fallback settle for turns whose agent frames were never observed
+      // (e.g. the shim attached mid-turn): without it the turn would hang
+      // until session_settled. Two gates keep it from settling a healthy
+      // run: (1) an agent cycle WAS observed (sawCycleThisTurn) - then
+      // session_settled owns the settle; (2) omp reports pending background
+      // work (sessionSettled:false) - then the run must stay active until
+      // the work drains and the wake cycle reports.
+      if (agentInvoked && !this.settledThisCycle && !this.sawCycleThisTurn && parsedSessionSettled !== false) {
+        this.settledThisCycle = true;
+        this.cycleActive = false;
+        return {
+          handled: true,
+          suppress: false,
+          emit: JSON.stringify({ type: 'agent_settled', aborted: status === 'aborted' }) + '\n'
+        };
+      }
+      // sessionSettled:false proves settlement is withheld for pending work:
+      // the run stays open by design, so say so in-thread.
+      if (agentInvoked && parsedSessionSettled === false) {
+        this.tickHoldOpen();
+      }
+      // Suppress prompt_result because T3 PiAdapter does not recognize it
+      return { handled: true, suppress: true };
+    }
+
+    // Check for session_settled -> translate to agent_settled
+    if (frame.type === 'session_settled') {
+      if (this.settledThisCycle) return { handled: true, suppress: true };
+      this.settledThisCycle = true;
+      this.cycleActive = false;
+      const isAborted = this.lastPromptStatus === 'aborted';
+      const synthesized = JSON.stringify({
+        type: 'agent_settled',
+        aborted: isAborted
+      }) + '\n';
+
+      return {
+        handled: true,
+        suppress: false,
+        emit: synthesized
+      };
+    }
+    // Check for get_state responses: T3's settle probe finalizes a turn only
+    // when data.pendingMessageCount === 0 (and isStreaming/isCompacting are
+    // false). omp reports queued user messages as queuedMessageCount and
+    // background jobs / detached subagents as hasPendingAsyncWork - the two
+    // together are the truth about whether the session can still produce
+    // output, so the alias must carry both: while work is pending the probe
+    // keeps the T3 run open, and the drain -> wake -> session_settled
+    // sequence finalizes it with the results inside the same run.
+    if (frame.type === 'response' && frame.command === 'get_state' && frame.success &&
+        typeof frame.data?.queuedMessageCount === 'number' && frame.data.pendingMessageCount === undefined) {
+      const data = frame.data;
+      const pending = data.hasPendingAsyncWork === true ||
+        (data.loop?.state === 'running' && data.isSettled === false);
+      if (data.hasPendingAsyncWork) this.tickHoldOpen();
+      const pendingMessageCount = data.queuedMessageCount + (pending ? 1 : 0);
+      const response = { ...frame, data: { ...data, pendingMessageCount } };
+      return { handled: true, emit: JSON.stringify(response) + '\n' };
+    }
+
+    // Buffer speculative automatic compactions and forward only real pairs.
+    if (frame.type === 'auto_compaction_start') {
+      this.bufferedCompactionStart = JSON.stringify({ ...frame, type: 'compaction_start' }) + '\n';
+      return { handled: true, suppress: true };
+    }
+    if (frame.type === 'auto_compaction_end') {
+      const startLine = this.bufferedCompactionStart;
+      this.bufferedCompactionStart = null;
+      if (frame.skipped === true) {
+        return { handled: true, suppress: true };
+      }
+      // OMP can prune in place without writing a summary. Pi uses the
+      // presence of result to distinguish completion from failure. Keep
+      // the real outcome for other methods and never invent token counts.
+      const pruned = (frame.action === 'shake' || frame.action === 'spotlight') &&
+        frame.result == null && frame.skipped === false && frame.aborted === false &&
+        frame.willRetry === false && !frame.errorMessage && !frame.error;
+      const end = { ...frame, type: 'compaction_end' };
+      if (pruned) end.result = {};
+      return { handled: true, emit: (startLine || '') + JSON.stringify(end) + '\n' };
+    }
+
+    // Suppress OMP-specific internal advisor_cost_changed
+    if (frame.type === 'advisor_cost_changed') {
+      return { handled: true, suppress: true };
+    }
+
+    // Passthrough
+    return { handled: false };
+  }
+}
+
+module.exports = {
+  SettlementTracker
+};

@@ -1,0 +1,275 @@
+'use strict';
+
+/**
+ * Adapts T3 Code's bundled pi extension for OMP at launch time.
+ *
+ * T3 spawns the shim with `--extension <cache>/pi-t3-mcp-extension.ts` and
+ * env `T3_PI_MCP_EXTENSION_PATH` pointing at the same file. That extension's
+ * input handler resolves `$name` skill mentions through
+ * `command.sourceInfo.path` (Pi's command shape). OMP's in-process command
+ * objects carry the same location under `command.path` instead, so on OMP the
+ * handler throws "undefined is not an object" on every `$name` prompt and the
+ * skill body is never inlined.
+ *
+ * The wire-level `get_commands` answer cannot fix this: the extension reads
+ * OMP's in-process list, not the shim's RPC response. The fix is to launch a
+ * shim-managed copy of the extension whose source is identical except that
+ * its `getCommands()` view projects OMP's `command.path` into
+ * `sourceInfo.path`. `T3_PI_MCP_EXTENSION_PATH` is repointed at the copy so
+ * the extension's own tool-ownership identity check (it resolves the loaded
+ * extension's path against that env var) keeps matching.
+ *
+ * The copy lives under the shim's cache dir (XDG_CACHE_HOME or ~/.cache,
+ * under omp-t3/) and is rewritten whenever the transformed output differs
+ * (T3 refreshes its own cache file on updates).
+ * The copy also guards delegate_task at the MCP client boundary. With the
+ * model policy active, unreadable source, a changed MCP-client marker, or a
+ * cache-write failure refuses launch. Skill-path drift only warns. With both
+ * model lists cleared, adaptation failures retain the original passthrough.
+ */
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { launchOptions } = require('./edition.js');
+const { atomicWriteFileSync, ompAgentDir } = require('./frames.js');
+const { createSubagentPolicy, policyRuntimeSource } = require('./subagent_policy.js');
+const { relayT3Result } = require('./tool_events.js');
+
+const T3_EXTENSION_BASENAME = 'pi-t3-mcp-extension.ts';
+const MCP_CLIENT_MARKER = 'const client = createMcpClient(endpoint, token);';
+const MCP_CLIENT_REPLACEMENT = [
+  policyRuntimeSource(),
+  MCP_CLIENT_MARKER,
+  'const ompt3CallTool = client.callTool.bind(client);',
+  'client.callTool = async (name, params, signal) => {',
+  '  const reason = ompt3SubagentPolicy.checkTool(name, params);',
+  '  if (reason) return { isError: true, content: [{ type: "text", text: reason }] };',
+  '  return ompt3CallTool(name, params, signal);',
+  '};'
+].join('\n');
+
+// Exact statement in T3's extension. Rewritten so every skill command OMP
+// serves — including project-level skills, `.omp/skills`, and skills whose
+// frontmatter name differs from their folder — exposes Pi's expected
+// `sourceInfo.path`.
+const GET_COMMANDS_MARKER =
+  'const commands = pi.getCommands().filter((command) => command.source === "skill");';
+const GET_COMMANDS_REPLACEMENT = [
+  'const commands = pi.getCommands()',
+  '    .filter((command) => command.source === "skill")',
+  '    .map((command) => typeof command.path === "string" && command.sourceInfo === undefined',
+  '      ? { ...command, sourceInfo: { path: command.path } }',
+  '      : command);'
+].join('\n');
+
+function defaultCachePath() {
+  const suffix = createSubagentPolicy().active ? '.policy' : '';
+  const cacheRoot = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
+  return path.join(cacheRoot, 'omp-t3', `pi-t3-mcp-extension${suffix}.compat.ts`);
+}
+
+/** OMP's local agent state lives here: the agent dir the shim gives its children. */
+function defaultAgentDbPath() {
+  return path.join(ompAgentDir(), 'agent.db');
+}
+
+/** Ledger key omp records startup-safety under: extension_startup:v<N>:<path>. */
+function deferralLedgerKey(extensionPath, version = 1) {
+  return `extension_startup:v${version}:${extensionPath}`;
+}
+
+/**
+ * Reads omp's deferred-extension ledger row for the adapted compat copy.
+ *
+ * omp writes, into its local agent.db `cache` table, a row per extension it
+ * has evaluated for deferred startup: key is `extension_startup:v<N>:<path>`
+ * (N = omp's ledger format version, v1 -> v3 over releases), value is
+ * `{ fingerprint: "<bytes>:<mtimeMs>", deferrable: <bool> }`. Old-format rows
+ * stay behind when omp bumps N, so the highest-N row for the path is the live
+ * one. After two consecutive launches with an unchanged file that row has
+ * `deferrable: true` — the proof that deferred loading is active and the
+ * extension's tool registration is not delaying the first message.
+ *
+ * Best-effort by design: any failure (node:sqlite unavailable, db missing,
+ * row absent) is reported as data, never thrown — `--check` degrades to WARN,
+ * the proxy path never calls this. node:sqlite is required lazily here so
+ * every other command (and the whole suite) runs on Node without the module.
+ * @param {{ extensionPath?: string, agentDbPath?: string }} [options]
+ * @returns {{
+ *   extensionPath: string, dbPath: string,
+ *   found: boolean, deferrable: boolean|null,
+ *   fingerprint: string|null, fingerprintMatches: boolean|null,
+ *   error: string|null
+ * }}
+ */
+function readDeferralLedger(options = {}) {
+  const extensionPath = options.extensionPath || defaultCachePath();
+  const dbPath = options.agentDbPath || defaultAgentDbPath();
+  const result = {
+    extensionPath,
+    dbPath,
+    found: false,
+    deferrable: null,
+    fingerprint: null,
+    fingerprintMatches: null,
+    error: null
+  };
+
+  if (!fs.existsSync(dbPath)) {
+    result.error = `ledger db not found at ${dbPath} (first omp launch pending?)`;
+    return result;
+  }
+
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = require('node:sqlite'));
+  } catch {
+    result.error = `node:sqlite is unavailable on Node ${process.version} (needs 22.13 or newer)`;
+    return result;
+  }
+
+  try {
+    // Read-only so --check never touches (or write-locks) omp's live agent.db.
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db.prepare('SELECT key, value FROM cache WHERE key LIKE ?').all('extension_startup:v%');
+      // omp versions the key format (extension_startup:v<N>:<path>) and leaves
+      // old-format rows behind; the highest N is the live row for this path.
+      const prefix = 'extension_startup:v';
+      let newest = null;
+      let newestVersion = 0;
+      for (const row of rows) {
+        if (typeof row.value !== 'string') continue;
+        const rest = row.key.startsWith(prefix) ? row.key.slice(prefix.length) : null;
+        const sep = rest === null ? -1 : rest.indexOf(':');
+        if (sep === -1 || rest.slice(sep + 1) !== extensionPath) continue;
+        const version = Number(rest.slice(0, sep));
+        if (!Number.isInteger(version) || version <= newestVersion) continue;
+        newestVersion = version;
+        newest = row.value;
+      }
+      if (newest !== null) {
+        result.found = true;
+        try {
+          const parsed = JSON.parse(newest);
+          result.deferrable = parsed.deferrable === true;
+          result.fingerprint = typeof parsed.fingerprint === 'string' ? parsed.fingerprint : null;
+        } catch {
+          result.error = 'ledger value is not valid JSON';
+        }
+      }
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    result.error = `cannot read ledger: ${err.message}`;
+    return result;
+  }
+
+  // Compare against the current compat copy (informational: a mismatch after
+  // a T3 refresh just means omp re-evaluates on next launch).
+  if (result.fingerprint) {
+    try {
+      const stat = fs.statSync(extensionPath);
+      const [bytes, mtimeMs] = result.fingerprint.split(':').map(Number);
+      result.fingerprintMatches = stat.size === bytes && Math.abs(stat.mtimeMs - mtimeMs) <= 1;
+    } catch {
+      result.fingerprintMatches = null;
+    }
+  }
+  return result;
+}
+
+/**
+ * Rewrites T3 extension argv entries to the shim-managed adapted copy.
+ * Only entries whose file basename is T3's extension are touched; user
+ * extensions pass through untouched.
+ * @param {string[]} ompArgs - translated args destined for omp.
+ * @param {{ cachePath?: string, log?: (message: string) => void }} [options]
+ * @returns {Promise<{ args: string[], extensionPath: string|null }>}
+ *   `args` is the argv to spawn; `extensionPath` is the adapted copy's path
+ *   (to be placed in the child's T3_PI_MCP_EXTENSION_PATH), or null when
+ *   nothing was adapted.
+ */
+async function adaptT3ExtensionArgs(ompArgs, options = {}) {
+  const policy = options.policy || createSubagentPolicy();
+  const cachePath = options.cachePath || defaultCachePath();
+  const log = options.log || ((message) => console.error(`[omp-t3] ${message}`));
+  const args = ompArgs.slice();
+  let extensionPath = null;
+  for (const { name, value, parts, index } of launchOptions(ompArgs)) {
+    if (!['--extension', '-e', '--hook'].includes(name)) continue;
+    if (!value || path.basename(value) !== T3_EXTENSION_BASENAME) continue;
+
+    let source;
+    try {
+      source = await fs.promises.readFile(value, 'utf8');
+    } catch (err) {
+      if (policy.active) throw new Error(`Cannot enforce subagent model policy: cannot read T3 extension ${value}: ${err.message}`);
+      log(`Cannot read T3 extension ${value}: ${err.message}. Passing it through unadapted.`);
+      continue;
+    }
+
+    let adapted = source;
+    if (policy.active) {
+      const clients = source.split(MCP_CLIENT_MARKER).length - 1;
+      if (clients !== 1) {
+        throw new Error(`Cannot enforce subagent model policy: T3 MCP client marker found ${clients} times in ${value}. Update omp-t3 for this T3 version; refusing an unguarded launch.`);
+      }
+      // A callback preserves literal $& in the embedded regex escaping code.
+      adapted = adapted.replace(MCP_CLIENT_MARKER, () => MCP_CLIENT_REPLACEMENT);
+    }
+    // OMP mounts MCP tools in bash. Preserve the tool identity, outcome
+    // and T3 HTML attachment even when bash finishes before the tool.
+    if (source.includes('const content = mcpModelContent(result);') &&
+        source.split(MCP_CLIENT_MARKER).length === 2) {
+      adapted = adapted.replace(MCP_CLIENT_MARKER, () => MCP_CLIENT_MARKER +
+        '\n  pi.on("tool_result", ' + relayT3Result.toString() + ');');
+    }
+    const occurrences = source.split(GET_COMMANDS_MARKER).length - 1;
+    if (occurrences !== 1) {
+      log(
+        `T3 extension ${value} no longer matches the known source (getCommands marker found ${occurrences} times). ` +
+        '$name skill inlining will fail until omp-t3 is updated.'
+      );
+      if (!policy.active) continue;
+    } else {
+      adapted = adapted.replace(GET_COMMANDS_MARKER, GET_COMMANDS_REPLACEMENT);
+    }
+
+    try {
+      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+      // Content-addressed rewrite: only touch the file when the output
+      // differs, so repeated launches don't churn the cache.
+      let existing = null;
+      try {
+        existing = fs.readFileSync(cachePath, 'utf8');
+      } catch {
+        // First run or cache cleared.
+      }
+      if (existing !== adapted) {
+        atomicWriteFileSync(cachePath, adapted);
+      }
+    } catch (err) {
+      if (policy.active) throw new Error(`Cannot enforce subagent model policy: cannot write T3 extension ${cachePath}: ${err.message}`);
+      log(`Cannot write adapted T3 extension copy ${cachePath}: ${err.message}. Passing the original through unadapted.`);
+      continue;
+    }
+
+    if (parts.length === 2) args[index + 1] = cachePath;
+    else args[index] = name + '=' + cachePath;
+    extensionPath = cachePath;
+  }
+  return { args, extensionPath };
+}
+
+module.exports = {
+  adaptT3ExtensionArgs,
+  defaultCachePath,
+  deferralLedgerKey,
+  readDeferralLedger,
+  GET_COMMANDS_MARKER,
+  GET_COMMANDS_REPLACEMENT,
+  MCP_CLIENT_MARKER
+};

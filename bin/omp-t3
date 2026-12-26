@@ -1,0 +1,346 @@
+#!/usr/bin/env node
+'use strict';
+
+const { parseArgs, resolveOmpPath, shimVersionInfo } = require('../src/cli.js');
+const { execFileSync, spawn } = require('node:child_process');
+const { launchOptions, resolveEdition } = require('../src/edition.js');
+const { ompAgentDir } = require('../src/frames.js');
+const { spawnAndProxy } = require('../src/proxy.js');
+const { adaptT3ExtensionArgs, readDeferralLedger } = require('../src/extension_compat.js');
+const { setupSessionSymlink } = require('../src/symlink.js');
+const { ModelCatalogManager } = require('../src/model_catalog.js');
+const pkg = require('../package.json');
+const { createSubagentPolicy } = require('../src/subagent_policy.js');
+
+let parsed, ompVersion;
+try {
+  parsed = parseArgs(process.argv.slice(2), () => {
+    try {
+      ompVersion = execFileSync(resolveOmpPath(), ['--version'], {
+        windowsHide: true, timeout: 2500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
+      });
+      return ompVersion;
+    } catch { return ''; }
+  });
+} catch (err) {
+  console.error(`[omp-t3] Launch refused: ${err.message}`);
+  process.exit(1);
+}
+
+switch (parsed.action) {
+  case 'version': {
+    // T3 Code reads --version and compares line 1 with the newest Pi release
+    // it knows about. The first three segments of our version are the
+    // upstream Pi release this shim targets, so line 1 is exactly that Pi
+    // base; line 2 adds the shim's full identity.
+    const info = shimVersionInfo();
+    if (!info) process.exit(1);
+    console.log(info.piBase);
+    console.log(`omp-t3 ${info.full} (Pi-compatible shim)`);
+    process.exit(0);
+    break;
+  }
+
+  case 'help': {
+    console.log(`
+omp-t3 - Out-of-process stdio RPC translator bridging T3 Code and Oh My Pi
+
+Usage:
+  omp-t3 [flags...]
+
+T3 Code Setup:
+  1. In Settings -> Providers, add or reuse one Pi instance named OMP
+  2. Set "Binary Path" to omp-t3 or the absolute path to the launcher
+     On Windows, run npm run build:windows in the checkout and use the printed .exe path
+  3. Leave Arguments empty, or use --profile <name> for a named OMP profile
+     Standard is the default. Set OMPT3_EDITION=lite only for Lite.
+     Use --config <path> for your own YAML overrides.
+  4. Click Refresh to discover models and start chatting!
+  5. In the thread try /omp help, /omp tools, /omp config, /omp memory or /omp stats
+     Use /tree, /queue and /omp agents tree to inspect the current session.
+     /btw <question> and /btw + <follow-up> keep side replies out of the main
+     prompt. During a run use T3 Steer with omp:btw <question> or omp:queue.
+     Use /tree pick to revisit a branch and /omp agents pick for task details.
+     /omp topics and /btw +? <question> let you return to an earlier topic.
+     /omp models --page 2 <provider>/ browses the native OMP catalog.
+     /omp todo edit opens a checklist in T3 and asks before saving it.
+
+Commands & Flags:
+  update [--self]    Show manual source update instructions. No packages are changed.
+  --check            Verify omp, model discovery, T3's launch shapes, the RPC
+                     contract, and session directory
+  --setup-symlink    Create ~/.pi/agent/sessions symlink for T3 Usage Dashboard
+  --version, -v      Show version information
+  --help, -h         Show this help message
+
+Environment:
+  OMPT3_DELEGATE_TASKS=0   Restore stock OMP tools. By default native task is
+                           disabled and delegation uses T3 delegate_task.
+  OMPT3_EDITION            Unset, blank or standard loads the local OMP preset.
+                           lite skips it and keeps your OMP profile and config.
+  OMPT3_SUBAGENT_CARDS=0   Use compact task rows instead of Pi child cards.
+  OMPT3_TREE_HISTORY=0     Keep branch back/forward history in memory only.
+  OMPT3_WIDGET_KEYS=<keys> Show up to four trusted OMP text widgets as Pi
+                           statuses. Comma-separated keys, empty by default.
+  OMPT3_PICKER_EXCLUDE     Hide matching provider/id entries in T3's picker
+                           only. Comma-separated patterns, * is a wildcard.
+  OMPT3_PICKER_NAMES       fit (Windows default) uses Codex/model and fits
+                           long GPT names. codex keeps names with that alias.
+                           full (default elsewhere) and compact (short names)
+                           use native openai-codex/model selection keys.
+  OMPT3_MAX_SUBAGENTS=<N>  Cap concurrent subagents at N: the shim injects
+                           omp's task.maxConcurrency overlay (excess spawns
+                           queue; the lead agent is told the limit). Unset or
+                           invalid = no change to the launch.
+  OMPT3_SUBAGENT_ALLOWED_MODELS     Comma-separated model IDs or * patterns.
+                                    Defaults: glm-5.3-flash, gemini-3.8-flash,
+                                    deepseek-v4.1-flash.
+  OMPT3_SUBAGENT_DISALLOWED_MODELS  Deny rules win. Defaults: gpt-*sol*,
+                                    *opus*, glm-5.3, glm-5.3:*.
+  Empty values clear each list. Set BOTH lists empty to disable the model
+  policy. Otherwise target.model is required and native task is blocked.
+  PI_CODING_AGENT_DIR      omp's agent directory. Defaults to ~/.omp/agent; the
+                           session link and the --check ledger follow it.
+
+OMP 19.8.14+ resolves configured tools itself. A launch-only overlay disables
+the native spawner by default. Older releases use a validated built-in list.
+Explicit --tools lists take precedence. Model restrictions remain active.
+A --no-tools session gets no policy extension, tool list, or prompt appendix. --no-tools
+together with task in --tools is refused while the model policy is on.
+The bridge presents ask forms one question at a time, with paged multiple
+choice, multiline editors and booldeck. It translates binary tool approvals
+and preserves multi-option grants.
+Other flags (e.g. --session, --fork, --hide-thinking) are forwarded to omp.
+When --mode rpc is received from T3 Code, it is automatically rewritten to --mode rpc-ui.
+`);
+    process.exit(0);
+    break;
+  }
+
+  case 'update': {
+    // T3 invokes this maintenance command even for local Pi distributions.
+    console.log('Local source installation. No changes made.');
+    console.log('After updating the source, run npm ci --ignore-scripts and npm run build:windows on Windows.');
+    break;
+  }
+
+  case 'setup-symlink': {
+    const res = setupSessionSymlink(false);
+    process.exit(res.success ? 0 : 1);
+    break;
+  }
+
+  case 'check': {
+    console.log('--- Checking OMP & T3 Integration Status ---');
+    let hasErrors = false;
+
+    // 1. Check OMP binary
+    let ompPath = null;
+    try {
+      ompPath = resolveOmpPath();
+      const ompVer = execFileSync(ompPath, ['--version'], { encoding: 'utf8', windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] }).trim();
+      console.log(`[PASS] OMP binary found at: ${ompPath} (${ompVer})`);
+    } catch (err) {
+      console.error(`[FAIL] Could not locate omp binary: ${err.message}`);
+      hasErrors = true;
+    }
+
+    // 2. Check Model Discovery
+    if (ompPath) {
+      try {
+        const { edition, args } = resolveEdition([]);
+        console.log('[INFO] OMP edition: ' + edition);
+        const mgr = new ModelCatalogManager(null, args);
+        const models = mgr.getModels(ompPath);
+        if (mgr.servingStale) throw new Error('Only a fallback model catalog is available');
+        const resp = mgr.createModelResponse('check-test', ompPath);
+        const sizeKb = (Buffer.byteLength(resp, 'utf8') / 1024).toFixed(1);
+        console.log(`[PASS] Model catalog discovery succeeded: ${models.length} models discovered.`);
+        console.log('       T3 model catalog: ' + sizeKb + ' KiB');
+      } catch (err) {
+        console.error(`[FAIL] Model discovery error: ${err.message}`);
+        hasErrors = true;
+      }
+    }
+
+    // 3. T3 Code 0.1.15+ can read this directly. Never change a Pi installation on startup.
+    console.log('[INFO] Set PI_CODING_AGENT_DIR in T3 to ' + ompAgentDir() + ' for usage history.');
+
+    // 4. Extension deferral ledger: proves omp deferred
+    //    this extension's startup (no first-message delay) after two
+    //    unchanged launches
+    {
+      const ledger = readDeferralLedger();
+      if (ledger.found && ledger.deferrable === true) {
+        const match = ledger.fingerprintMatches === null
+          ? 'fingerprint unchecked (compat copy not stat-able)'
+          : ledger.fingerprintMatches ? 'fingerprint matches current compat copy' : 'fingerprint is stale (omp re-evaluates on next launch)';
+        console.log(`[PASS] Extension deferral: deferred startup active (${match}).`);
+      } else if (ledger.found && ledger.deferrable === false) {
+        console.warn('[WARN] Extension deferral: ledger row exists but deferrable is false — omp loads it eagerly (first-message delay).');
+      } else if (ledger.found) {
+        console.warn(`[WARN] Extension deferral: ledger row is unreadable (${ledger.error}) — run omp-t3 twice unchanged, then re-run --check.`);
+      } else {
+        const reason = ledger.error ? ` (${ledger.error})` : '';
+        console.warn(`[WARN] Extension deferral: no ledger row yet${reason} — run omp-t3 twice unchanged, then re-run --check.`);
+      }
+    }
+
+    // Reuse the normal chat readiness check from the contract probe.
+    // Both probes close stdin and wait for OMP to exit, including on Windows.
+    const { probeContract, CHAT_ARGS } = require('../src/contract_probe.js');
+    const reportShape = (args, checks) => {
+      const label = 'Launch shape "' + args.join(' ') + '"';
+      const failure = checks.find(check => !check.ok);
+      if (failure) {
+        console.error('[FAIL] ' + label + ': ' + failure.detail);
+        hasErrors = true;
+      } else {
+        console.log('[PASS] ' + label + ': reached ready');
+      }
+    };
+    (async () => {
+      const short = [...CHAT_ARGS, '--offline', '--no-extensions', '--no-tools'];
+      reportShape(short, await probeContract({ launcherPath: __filename, launchArgs: short }));
+      const contract = await probeContract({ launcherPath: __filename });
+      reportShape(CHAT_ARGS, contract.slice(0, 1));
+      for (const result of contract) {
+        if (result.ok) {
+          console.log(`[PASS] Contract: ${result.name} (${result.detail})`);
+        } else {
+          console.error(`[FAIL] Contract: ${result.name}: ${result.detail}`);
+          hasErrors = true;
+        }
+      }
+      console.log('--------------------------------------------');
+      if (hasErrors) {
+        console.error('Integration checks failed.');
+        process.exit(1);
+      } else {
+        console.log('All checks passed! omp-t3 is ready for T3 Code.');
+        process.exit(0);
+      }
+    })().catch((err) => {
+      console.error(`[FAIL] Diagnostic step: ${err.message}`);
+      process.exit(1);
+    });
+    break;
+  }
+
+  case 'proxy':
+  default: {
+    const ompArgs = parsed.ompArgs || ['--mode', 'rpc-ui'];
+    const validateLegacy = parsed.delegation?.injectedTools === true;
+    const options = { taskOverlay: parsed.delegation?.taskOverlay, edition: parsed.edition, ompVersion };
+    const launch = (args) => {
+      adaptT3ExtensionArgs(args)
+        .then(({ args: finalArgs, extensionPath }) => {
+          spawnAndProxy(finalArgs, { ...options, t3ExtensionPath: extensionPath });
+        })
+        .catch((err) => {
+          if (createSubagentPolicy().active) {
+            console.error(`[omp-t3] Launch refused: ${err.message}`);
+            process.exitCode = 1;
+            return;
+          }
+          console.error(`[omp-t3] Extension adaptation failed (${err && err.message ? err.message : err}); launching without it.`);
+          spawnAndProxy(args, options);
+        });
+    };
+
+    if (validateLegacy) {
+      // Only shim-injected tools are validated. User-selected tools and
+      // prompts are passed through unchanged, including on opt-out.
+      const ompPath = resolveOmpPath();
+      const args = ompArgs.slice();
+      const tools = [...launchOptions(args)].find(option => option.name === '--tools');
+      const probeTools = () => new Promise((resolve) => {
+        let probe;
+        try {
+          probe = spawn(ompPath, args, {
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            detached: process.platform !== 'win32',
+            env: { ...process.env, PI_CODING_AGENT_DIR: ompAgentDir() }
+          });
+        } catch (err) {
+          // On Windows a non-executable file can throw before a child exists.
+          resolve({ ok: false, error: err.message });
+          return;
+        }
+        let stderr = '';
+        let result = null;
+        const killProbe = (signal = 'SIGKILL') => {
+          try {
+            if (process.platform === 'win32') probe.kill(signal);
+            else if (probe.pid) process.kill(-probe.pid, signal);
+          } catch (err) {
+            if (err.code !== 'ESRCH') console.error(`[omp-t3] Probe cleanup failed: ${err.message}`);
+          }
+        };
+        const signalHandlers = new Map();
+        for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+          const handler = () => {
+            killProbe();
+            for (const [sig, fn] of signalHandlers) process.removeListener(sig, fn);
+            process.kill(process.pid, signal);
+          };
+          signalHandlers.set(signal, handler);
+          process.once(signal, handler);
+        }
+        const timer = setTimeout(() => {
+          result = { ok: false, error: 'validation timed out before ready' };
+          killProbe();
+        }, 5000);
+        const lines = require('node:readline').createInterface({ input: probe.stdout });
+        lines.on('line', (line) => {
+          try {
+            if (!result && JSON.parse(line).type === 'ready') {
+              result = { ok: true };
+              clearTimeout(timer);
+              killProbe();
+            }
+          } catch { /* Startup logs need not be JSON. */ }
+        });
+        probe.stderr.on('data', (data) => { stderr = (stderr + data).slice(-65536); });
+        probe.once('error', (err) => { result = { ok: false, error: err.message }; });
+        probe.once('close', (code, signal) => {
+          clearTimeout(timer);
+          lines.close();
+          killProbe();
+          for (const [sig, fn] of signalHandlers) process.removeListener(sig, fn);
+          resolve(result || { ok: false, error: stderr || `exited before ready (${signal || code})` });
+        });
+      });
+      (async () => {
+        let reason = 'tool validation did not converge';
+        for (let round = 0; round < 5; round++) {
+          const result = await probeTools();
+          if (result.ok) {
+            launch(args);
+            return;
+          }
+          reason = result.error;
+          const match = reason.match(/(?:Unknown tools? in --tools|unavailable in this session): ([^\n]+)/);
+          if (!match) break;
+          const rejected = match[1].split(',').map((s) => s.trim().replace(/\.$/, ''));
+          if (!tools) break;
+          const idx = tools.index;
+          const current = args[idx + 1].split(',');
+          const kept = current.filter((name) => !rejected.includes(name));
+          if (!kept.length || kept.length === current.length) break;
+          args[idx + 1] = kept.join(',');
+        }
+        const shown = reason.split('\n')[0].replace(/[\u0000-\u001f\u007f]/g, '?');
+        console.error(`[omp-t3] Delegation enforcement degraded: ${shown}. Launching with stock tooling and the original user arguments.`);
+        launch(parsed.delegation.fallbackArgs);
+      })().catch((err) => {
+        console.error(`[omp-t3] Delegation validation failed: ${err.message}. Launching with the original user arguments.`);
+        launch(parsed.delegation.fallbackArgs);
+      });
+    } else {
+      launch(ompArgs);
+    }
+    break;
+  }
+}
