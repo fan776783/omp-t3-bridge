@@ -50,7 +50,7 @@ npm run smoke:windows -- --live-model provider/model
 ## 常见情况
 
 - **找不到 OMP**。设置 `OMP_PATH` 为实际可执行文件。T3 和终端继承的 PATH 可能不同。
-- **T3 把 OMP 当作官方 Pi 提示更新**。核对所选文件是生成的 `build\omp-t3.exe`，同目录存在 `package.json` 和 `export-html`。关闭使用该文件的进程后重建，再刷新提供方。
+- **T3 把 OMP 当作官方 Pi 提示更新**。核对所选文件是生成的 `build/omp-t3`（Windows 为 `build\omp-t3.exe`），不要直接指向 `bin/omp-t3`，并确认同目录存在 `package.json` 和 `export-html`。关闭使用该文件的进程后重新执行 `npm run build`（Windows 为 `npm run build:windows`），再刷新提供方。
 - **没有可用模型**。先用相同配置档登录 OMP，核对 `--profile`、`--config` 和选择器筛选条件。模型列表可能包含私有服务地址，排障时请只分享必要的脱敏信息。
 - **扩展启动记录为空**。全新配置档还没有历史记录，首次自检可能提示 `Extension deferral`。请检查其他启动和 RPC 项是否通过。
 - **扩展适配失败**。T3 内置扩展发生变化时，桥接会拒绝无法执行模型策略的启动。保留策略设置，检查 T3 和 OMP 版本以及适配测试结果。

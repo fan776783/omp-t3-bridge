@@ -50,8 +50,8 @@ Usage:
 
 T3 Code Setup:
   1. In Settings -> Providers, add or reuse one Pi instance named OMP
-  2. Set "Binary Path" to omp-t3 or the absolute path to the launcher
-     On Windows, run npm run build:windows in the checkout and use the printed .exe path
+  2. Set "Binary Path" to the built launcher path
+     Run npm run build in the checkout (or npm run build:windows on Windows) and use the printed path
   3. Leave Arguments empty, or use --profile <name> for a named OMP profile
      Standard is the default. Set OMPT3_EDITION=lite only for Lite.
      Use --config <path> for your own YAML overrides.
@@ -120,7 +120,7 @@ When --mode rpc is received from T3 Code, it is automatically rewritten to --mod
   case 'update': {
     // T3 invokes this maintenance command even for local Pi distributions.
     console.log('Local source installation. No changes made.');
-    console.log('After updating the source, run npm ci --ignore-scripts and npm run build:windows on Windows.');
+    console.log('After updating the source, run npm ci --ignore-scripts and npm run build (or npm run build:windows on Windows).');
     break;
   }
 

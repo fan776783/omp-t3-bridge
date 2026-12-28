@@ -2,9 +2,19 @@
 
 在 T3 Code 中用一个 Pi 提供方运行 [Oh My Pi](https://github.com/can1357/oh-my-pi)（OMP）。桥接程序通过标准输入输出转换 T3 的 Pi 请求和 OMP 的 `rpc-ui` 事件。模型和登录由 OMP 管理。
 
-## Windows 快速开始
+## 快速开始
 
-准备好 T3 Code、已登录且可用的 OMP、Node.js 和 npm。建议使用 Node.js 24。Windows 启动器用系统的 .NET Framework 4.x C# 编译器构建。请先将源码放在长期使用的目录中，再打开 PowerShell 执行以下命令。
+准备好 T3 Code、已登录且可用的 OMP、Node.js 和 npm。建议使用 Node.js 24。Windows 启动器用系统的 .NET Framework 4.x C# 编译器构建。请先将源码放在长期使用的目录中，再执行以下命令。
+
+### macOS / Linux
+
+```bash
+npm ci --ignore-scripts
+npm run build
+./build/omp-t3 --check
+```
+
+### Windows（PowerShell）
 
 ```powershell
 npm ci --ignore-scripts
@@ -13,11 +23,11 @@ npm run build:windows
 ```
 
 1. 在 T3 Code 的「设置 → 智能体提供方」添加一个 **Pi** 实例，或复用已有实例。名称填 **OMP**。
-2. 在「命令」填构建时输出的 `build\omp-t3.exe` **绝对路径**。参数留空。使用命名配置档时可填 `--profile work`。
+2. 在「命令」填构建时输出的 `build/omp-t3`（Windows 为 `build\omp-t3.exe`）**绝对路径**。请勿直接填写 `bin/omp-t3`，否则缺少同目录标记文件会被 T3 误识别为官方 Pi 并提示更新。参数留空；使用命名配置档时可填 `--profile work`。
 3. 要在选择器中保留完整 GPT 名称，并将来源缩为 `Codex`，请在这个提供方的环境变量中填写 `OMPT3_PICKER_NAMES=codex`。
 4. 刷新提供方，选择模型。在普通聊天里输入 `/omp`、`/omp tools` 和 `/omp memory` 检查状态。
 
-找不到 OMP 时，将该提供方的 `OMP_PATH` 设为真实 `omp.exe` 的完整路径。启动器记录构建时的 Node 和源码位置，移动目录或更换 Node 路径后需要重新构建。保留项目目录、`node_modules` 和整个 `build` 目录。`build/package.json` 与 `build/export-html` 供 T3 识别第三方 Pi 发行版。
+找不到 OMP 时，将该提供方的 `OMP_PATH` 设为真实 `omp`（Windows 为 `omp.exe`）的完整路径。启动器记录构建时的 Node 和源码位置，移动目录或更换 Node 路径后需要重新构建。保留项目目录、`node_modules` 和整个 `build` 目录。`build/package.json` 与 `build/export-html` 供 T3 识别第三方 Pi 发行版。
 
 ## 一个提供方，两种配置
 

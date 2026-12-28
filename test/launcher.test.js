@@ -38,6 +38,32 @@ test('the Windows provider identifies its own package for T3 without changing th
   assert.equal(fs.readFileSync(output, 'utf8'), 'launcher');
 });
 
+test('the POSIX build generates a launcher with T3 third-party Pi provider layout', t => {
+  const { buildForPlatform, shellQuote } = require('../scripts/build.js');
+  assert.equal(shellQuote("/tmp/a'b $c"), "'/tmp/a'\\''b $c'");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omp-t3-posix-build-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const entryDir = path.join(dir, "entry with 'space'");
+  const buildDir = path.join(dir, 'build');
+  fs.mkdirSync(entryDir, { recursive: true });
+  const entry = path.join(entryDir, 'entry.js');
+  fs.writeFileSync(entry, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));');
+
+  const output = buildForPlatform({ platform: 'darwin', entry, buildDir });
+  assert.equal(output, path.join(buildDir, 'omp-t3'));
+  assert.ok(fs.statSync(path.join(buildDir, 'export-html')).isDirectory());
+  const meta = JSON.parse(fs.readFileSync(path.join(buildDir, 'package.json'), 'utf8'));
+  assert.equal(meta.piConfig.name, require('../package.json').name);
+
+  if (!windows) {
+    const args = ['--mode', 'rpc', 'a b', "single'quote", '$HOME'];
+    const result = spawnSync(output, args, { encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), args);
+  }
+});
+
 // Exercise the installed CLI boundary, including validation, fallback and launch.
 async function runLauncher(t, scenario, args = [], env = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ompt3-launch-'));

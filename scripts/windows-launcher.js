@@ -16,7 +16,7 @@ function installProviderLayout(output) {
   const manifest = path.join(dir, 'package.json');
   const name = require('../package.json').name;
   const identity = { name, private: true, type: 'commonjs', piConfig: { name } };
-  if (!fs.statSync(output).isFile()) throw new Error('Expected a Windows launcher');
+  if (!fs.statSync(output).isFile()) throw new Error('Expected a launcher file');
   if (fs.existsSync(manifest)) {
     const existing = JSON.parse(fs.readFileSync(manifest, 'utf8'));
     if (existing.name !== name || existing.piConfig?.name !== name) {
