@@ -24,8 +24,8 @@
  * (T3 refreshes its own cache file on updates).
  * The copy also guards delegate_task at the MCP client boundary. With the
  * model policy active, unreadable source, a changed MCP-client marker, or a
- * cache-write failure refuses launch. Skill-path drift only warns. With both
- * model lists cleared, adaptation failures retain the original passthrough.
+ * cache-write failure refuses launch. Skill-path drift only warns. Without
+ * model lists (the default), adaptation failures retain the original passthrough.
  */
 
 const fs = require('node:fs');

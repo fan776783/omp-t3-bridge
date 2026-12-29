@@ -6,6 +6,10 @@ const assert = require('node:assert/strict');
 const { parseArgs, subagentOverlayPath } = require('../src/cli.js');
 const preset = ['--config', require('node:path').resolve(__dirname, '../assets/omp-native-local.yml')];
 
+// Routing must compose with a configured model policy. The unrestricted
+// default is covered in subagent_policy.test.js and launcher.test.js.
+process.env.OMPT3_SUBAGENT_ALLOWED_MODELS = 'glm-5.3-flash';
+
 // --- Delegation enforcement (default on; OMPT3_DELEGATE_TASKS=0 opts out) ---
 
 test('enforcement: an unknown runtime receives the legacy task-free tools list and the policy', () => {
@@ -54,7 +58,7 @@ test('native tool selection never probes or widens restricted and explicit launc
 });
 
 // omp 19.2.0+ rejects --extension in a --no-tools session, so even the
-// active default policy must add nothing there (cli.test.js pins the same
+// active model policy must add nothing there (cli.test.js pins the same
 // shape with the policy disabled; this one proves the suppression is
 // unconditional). See the fail-closed task guard in parseArgs.
 test('enforcement: --no-tools launches carry no policy extension, appendix, or tool list', () => {

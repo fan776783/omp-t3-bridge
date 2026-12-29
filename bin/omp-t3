@@ -93,18 +93,17 @@ Environment:
                            queue; the lead agent is told the limit). Unset or
                            invalid = no change to the launch.
   OMPT3_SUBAGENT_ALLOWED_MODELS     Comma-separated model IDs or * patterns.
-                                    Defaults: glm-5.3-flash, gemini-3.8-flash,
-                                    deepseek-v4.1-flash.
-  OMPT3_SUBAGENT_DISALLOWED_MODELS  Deny rules win. Defaults: gpt-*sol*,
-                                    *opus*, glm-5.3, glm-5.3:*.
-  Empty values clear each list. Set BOTH lists empty to disable the model
-  policy. Otherwise target.model is required and native task is blocked.
+                                    Unset or empty allows any model.
+  OMPT3_SUBAGENT_DISALLOWED_MODELS  Same syntax, and deny rules win. Unset or
+                                    empty denies nothing.
+  Setting either list turns the model policy on: target.model is then
+  required and native task is blocked. It is off by default.
   PI_CODING_AGENT_DIR      omp's agent directory. Defaults to ~/.omp/agent; the
                            session link and the --check ledger follow it.
 
 OMP 19.8.14+ resolves configured tools itself. A launch-only overlay disables
 the native spawner by default. Older releases use a validated built-in list.
-Explicit --tools lists take precedence. Model restrictions remain active.
+Explicit --tools lists take precedence. Configured model restrictions remain active.
 A --no-tools session gets no policy extension, tool list, or prompt appendix. --no-tools
 together with task in --tools is refused while the model policy is on.
 The bridge presents ask forms one question at a time, with paged multiple

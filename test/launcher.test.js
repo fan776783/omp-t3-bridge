@@ -160,6 +160,7 @@ setInterval(()=>{},1000);
 }
 
 function tools(args) {const idx=args.indexOf('--tools'); return idx<0 ? undefined : args[idx+1];}
+const restricted = { OMPT3_SUBAGENT_ALLOWED_MODELS: 'glm-5.3-flash' };
 
 test('launcher loads the original configuration once with the task guard on modern OMP', async t => {
   const { launches, probes } = await runLauncher(t, 'modern', ['--config', 'work.yml', '--profile', 'work']);
@@ -172,13 +173,13 @@ test('launcher loads the original configuration once with the task guard on mode
   assert.deepEqual(overlays.slice(0, 2), [bundled, 'work.yml']);
   assert.equal(args[args.indexOf('--profile') + 1], 'work');
   assert.equal(fs.readFileSync(args[args.lastIndexOf('--config') + 1], 'utf8'), 'task:\n  maxRecursionDepth: 0\n');
-  assert.ok(args.includes('--extension'));
-  assert.ok(args.some(x => x.includes('Subagent model policy')));
+  assert.ok(args.some(x => x.includes('tool-inventory-')));
+  assert.ok(!args.some(x => /Subagent model policy|subagent-policy-/.test(x)), 'models are unrestricted by default');
 });
 
 test('literal arguments cannot become options or displace policy after the terminator', async t => {
   const suffix = ['--', '--offline', '--tools=task', '--config=literal'];
-  const { launches } = await runLauncher(t, 'modern', ['--system-prompt', '--offline', ...suffix]);
+  const { launches } = await runLauncher(t, 'modern', ['--system-prompt', '--offline', ...suffix], restricted);
   const [args] = launches;
   assert.deepEqual(args.slice(-suffix.length), suffix);
   assert.equal(args[args.indexOf('--system-prompt') + 1], '--offline');
@@ -209,7 +210,7 @@ test('legacy pruning edits the injected tools list, never a literal option value
 });
 
 test('launcher falls back to original user arguments when every built-in is rejected', async t=>{
-  const result=await runLauncher(t,'all',['--append-system-prompt=USER RULE']);
+  const result=await runLauncher(t,'all',['--append-system-prompt=USER RULE'],restricted);
   assert.match(result.stdout,/"type":"ready"/);
   const final=result.launches.at(-1);
   assert.equal(tools(final),undefined,'empty enforced list must never launch');
@@ -221,7 +222,7 @@ test('launcher falls back to original user arguments when every built-in is reje
 
 for (const flags of [['--tools','read,missing'],['--tools=read,missing']]) {
  test('launcher preserves explicit tool flags without probing '+flags[0], async t=>{
-  const result=await runLauncher(t,'single',[...flags,'--append-system-prompt','USER RULE']);
+  const result=await runLauncher(t,'single',[...flags,'--append-system-prompt','USER RULE'],restricted);
   assert.equal(result.launches.length,1,'user-selected tools must not be probed or pruned');
   assert.ok(flags.every(flag=>result.launches[0].includes(flag)));
   assert.ok(result.launches[0].some(arg => arg.startsWith('USER RULE\n\n') && arg.includes('Subagent model policy')));
@@ -278,7 +279,7 @@ test('launcher refuses an incompatible T3 bridge instead of starting without the
  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const extension=path.join(dir,'pi-t3-mcp-extension.ts');
  fs.writeFileSync(extension,'export default function changedUpstream() {}');
- const result=await runLauncher(t,'single',['--extension',extension]);
+ const result=await runLauncher(t,'single',['--extension',extension],restricted);
  assert.match(result.stderr,/Launch refused: Cannot enforce subagent model policy/);
  assert.doesNotMatch(result.stdout,/"type":"ready"/,'no unguarded final launch');
  assert.equal(result.launches.length,2,'only the rejected and ready validation probes may start');
@@ -290,20 +291,22 @@ test('launcher refuses malformed model lists before starting OMP', async t => {
  assert.match(result.stderr,/Launch refused: OMPT3_SUBAGENT_ALLOWED_MODELS/);
 });
 
-test('launcher refuses an unwritable policy cache before starting OMP', async t => {
+test('an unwritable cache refuses OMP only when a model policy is set', async t => {
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ompt3-cache-failure-'));
  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const blocker=path.join(dir,'file');
  fs.writeFileSync(blocker,'block directory creation');
- const result=await runLauncher(t,'single',[],{XDG_CACHE_HOME:blocker});
+ const result=await runLauncher(t,'single',[],{XDG_CACHE_HOME:blocker,...restricted});
  assert.equal(result.launches.length,0);
  assert.match(result.stderr,/Launch refused:/);
+ const open=await runLauncher(t,'none',[],{XDG_CACHE_HOME:blocker});
+ assert.match(open.stdout,/"type":"ready"/);
+ assert.match(open.stderr,/Tool inventory unavailable/);
 });
 
-test('Lite with both lists cleared and routing opt-out restores stock launch behavior', async t => {
+test('Lite without model lists and with routing opt-out restores stock launch behavior', async t => {
  const result=await runLauncher(t,'single',['--append-system-prompt','USER RULE'],{
-   OMPT3_EDITION:'lite',
-   OMPT3_DELEGATE_TASKS:'0',OMPT3_SUBAGENT_ALLOWED_MODELS:'',OMPT3_SUBAGENT_DISALLOWED_MODELS:''
+   OMPT3_EDITION:'lite',OMPT3_DELEGATE_TASKS:'0'
  });
  assert.equal(result.launches.length,1);
  assert.deepEqual(result.launches[0],['--mode','rpc-ui','--append-system-prompt','USER RULE']);

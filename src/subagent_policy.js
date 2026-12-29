@@ -10,21 +10,16 @@ const { inventorySource } = require('./omp_features');
 // Keep this factory self-contained: the extension adapter embeds the same
 // implementation in T3's TypeScript bridge, without runtime imports.
 function createSubagentPolicy(env = process.env) {
-  const read = (name, defaults) => {
-    if (env[name] === undefined) return defaults;
-    if (env[name].trim() === '') return [];
+  const read = name => {
+    if (!env[name]?.trim()) return [];
     const values = env[name].split(',').map(value => value.trim());
     if (values.some(value => !value || /\s|[\u0000-\u001f\u007f]/.test(value))) {
       throw new Error(`${name} must contain comma-separated model IDs or * patterns, not display names or empty entries.`);
     }
     return [...new Set(values)];
   };
-  const allowed = read('OMPT3_SUBAGENT_ALLOWED_MODELS', [
-    'glm-5.3-flash', 'gemini-3.8-flash', 'deepseek-v4.1-flash'
-  ]);
-  const disallowed = read('OMPT3_SUBAGENT_DISALLOWED_MODELS', [
-    'gpt-*sol*', '*opus*', 'glm-5.3', 'glm-5.3:*'
-  ]);
+  const allowed = read('OMPT3_SUBAGENT_ALLOWED_MODELS');
+  const disallowed = read('OMPT3_SUBAGENT_DISALLOWED_MODELS');
   const active = allowed.length > 0 || disallowed.length > 0;
   const compile = pattern => {
     const source = pattern.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
@@ -69,29 +64,38 @@ function policyRuntimeSource() {
   return `const ompt3SubagentPolicy = (${createSubagentPolicy.toString()})(process.env);`;
 }
 
-// A separate hook also covers native task and configured MCP aliases, even if
-// the launch has no bundled T3 bridge. Content-keyed paths avoid concurrent
-// installations overwriting an extension that another session is loading.
-function subagentPolicyArgs(policy) {
-  if (!policy.active) return [];
+// The generated extension reports the tool inventory. With model lists set it
+// also hooks native task and configured MCP aliases, even if the launch has no
+// bundled T3 bridge. Content-keyed paths avoid concurrent installations
+// overwriting an extension that another session is loading.
+function bridgeExtensionArgs(policy) {
   const source = [
-    policyRuntimeSource(),
-    'export default function ompT3SubagentPolicy(pi) {',
-    '  pi.on("tool_call", (event) => {',
-    '    const reason = ompt3SubagentPolicy.checkTool(event.toolName, event.input);',
-    '    if (reason) return { block: true, reason };',
-    '  });',
+    ...(policy.active ? [policyRuntimeSource()] : []),
+    'export default function ompT3Bridge(pi) {',
+    ...(policy.active ? [
+      '  pi.on("tool_call", (event) => {',
+      '    const reason = ompt3SubagentPolicy.checkTool(event.toolName, event.input);',
+      '    if (reason) return { block: true, reason };',
+      '  });'
+    ] : []),
     inventorySource(),
     '}'
   ].join('\n');
   const hash = crypto.createHash('sha256').update(source).digest('hex').slice(0, 16);
   const cacheDir = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
-  const file = path.join(cacheDir, 'omp-t3', `subagent-policy-${hash}.ts`);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== source) {
-    atomicWriteFileSync(file, source);
+  const file = path.join(cacheDir, 'omp-t3', `${policy.active ? 'subagent-policy' : 'tool-inventory'}-${hash}.ts`);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== source) {
+      atomicWriteFileSync(file, source);
+    }
+  } catch (err) {
+    // Only a configured model policy may refuse a launch.
+    if (policy.active) throw err;
+    console.error(`[omp-t3] Tool inventory unavailable: ${err.message}`);
+    return [];
   }
   return ['--extension', file];
 }
 
-module.exports = { createSubagentPolicy, policyRuntimeSource, subagentPolicyArgs };
+module.exports = { createSubagentPolicy, policyRuntimeSource, bridgeExtensionArgs };

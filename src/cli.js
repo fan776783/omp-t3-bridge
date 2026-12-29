@@ -7,7 +7,7 @@ const { execSync } = require('node:child_process');
 const pkg = require('../package.json');
 const { atomicWriteFileSync } = require('./frames.js');
 const { launchOptions, resolveEdition } = require('./edition.js');
-const { createSubagentPolicy, subagentPolicyArgs } = require('./subagent_policy.js');
+const { createSubagentPolicy, bridgeExtensionArgs } = require('./subagent_policy.js');
 
 /**
  * Legacy tool list for versions without the verified task depth setting
@@ -119,7 +119,8 @@ function parseArgs(argv, getVersion) {
   // `task` tool is removed from the enabled set and the routing policy is
   // appended to the system prompt, so delegated/subagent work goes through
   // T3's delegate_task MCP tool (isolated, openable child threads).
-  // Model restrictions are independent of delegation routing, explicit tool
+  // Model restrictions are opt-in (OMPT3_SUBAGENT_ALLOWED_MODELS and
+  // OMPT3_SUBAGENT_DISALLOWED_MODELS), independent of routing, explicit tool
   // lists, and readiness fallback. Keep them on every launch path — except
   // `--no-tools` (T3 Code's short-lived text-generation runs): omp 19.2.0+
   // rejects --extension there, so the guard hook cannot load, and with no
@@ -133,7 +134,9 @@ function parseArgs(argv, getVersion) {
   }
   if (!noTools) {
     appendSystemPrompt(rewritten, modelPolicy.prompt);
-    rewritten.push(...subagentPolicyArgs(modelPolicy));
+    // Lite with routing off and no model lists is a stock OMP launch.
+    const stock = resolved.edition === 'lite' && process.env.OMPT3_DELEGATE_TASKS === '0' && !modelPolicy.active;
+    if (!stock) rewritten.push(...bridgeExtensionArgs(modelPolicy));
   }
   const fallbackArgs = rewritten.slice();
   const routeDelegation = !noTools && process.env.OMPT3_DELEGATE_TASKS !== '0' && !toolsFound;

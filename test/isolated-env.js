@@ -13,4 +13,6 @@ delete process.env.OMPT3_EDITION;
 delete process.env.OMPT3_PICKER_EXCLUDE;
 delete process.env.OMPT3_PICKER_NAMES;
 delete process.env.OMPT3_WIDGET_KEYS;
+delete process.env.OMPT3_SUBAGENT_ALLOWED_MODELS;
+delete process.env.OMPT3_SUBAGENT_DISALLOWED_MODELS;
 process.once('exit', () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));

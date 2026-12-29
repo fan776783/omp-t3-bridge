@@ -65,7 +65,7 @@ T3 的单个 Pi 提供方可以使用 `--profile work` 和可重复的 `--config
 
 ## 委托与权限
 
-默认使用 T3 的 `delegate_task`。子任务需要显式指定目标模型，默认仅允许 GLM 5.3 Flash、Gemini 3.8 Flash 和 DeepSeek V4.1 Flash。拒绝规则优先。标准版和精简版使用相同的模型策略，原生 `task` 默认受限。T3 用 `--no-tools` 生成标题等短文本时不会加载策略扩展，同时指定受限的 `task` 会被拒绝。
+默认使用 T3 的 `delegate_task`。默认不限制子任务使用的模型。需要限制时设置 `OMPT3_SUBAGENT_ALLOWED_MODELS` 或 `OMPT3_SUBAGENT_DISALLOWED_MODELS`，值为逗号分隔的模型 ID，支持 `*` 通配。设置任意一项后，子任务必须显式指定目标模型，拒绝规则优先。标准版和精简版使用相同的模型策略，原生 `task` 默认受限。T3 用 `--no-tools` 生成标题等短文本时不会加载策略扩展，启用模型策略时，同时指定 `task` 会被拒绝。
 
 当 OMP 上报子任务事件时，桥接将其显示为 Pi 卡片。用 `/omp agents`、`/omp agents tree`、`/omp agents recent`、`/omp agents history` 或 `/omp agents pick` 查看进度和统计。生成中用 `omp:agents` 查询，`omp:agents stop ID` 需要确认。缺少 T3 线程 ID 的原生卡片不能跳转到独立线程。`OMPT3_SUBAGENT_CARDS=0` 使用紧凑工具行。
 

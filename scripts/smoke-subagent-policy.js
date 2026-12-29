@@ -12,6 +12,10 @@ const { once } = require('node:events');
 const { parseArgs, resolveOmpPath } = require('../src/cli');
 const { adaptT3ExtensionArgs, GET_COMMANDS_MARKER, GET_COMMANDS_REPLACEMENT } = require('../src/extension_compat');
 
+// The policy is off by default, so this probe configures it explicitly.
+process.env.OMPT3_SUBAGENT_ALLOWED_MODELS = 'glm-5.3-flash,gemini-3.8-flash,deepseek-v4.1-flash';
+process.env.OMPT3_SUBAGENT_DISALLOWED_MODELS = 'gpt-*sol*,*opus*,glm-5.3,glm-5.3:*';
+
 async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ompt3-policy-smoke-'));
   const calls = [];

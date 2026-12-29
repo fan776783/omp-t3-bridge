@@ -84,6 +84,7 @@ test('typos fail launches without echoing input or breaking version and help pro
 
 test('switching changes only the preset on both launch paths, retaining delegation and model guards', () => {
   const input = ['--mode', 'rpc', '--profile', 'work', '--approval-mode', 'always-ask'];
+  process.env.OMPT3_SUBAGENT_ALLOWED_MODELS = 'glm-5.3-flash';
   try {
     for (const version of ['19.8.14', '19.1.0']) {
       process.env.OMPT3_EDITION = 'lite';
@@ -106,5 +107,8 @@ test('switching changes only the preset on both launch paths, retaining delegati
       assert.equal(ompArgs.includes(bundled), edition === 'standard');
       assert.ok(ompArgs.includes('--no-tools') && !ompArgs.includes('--extension'));
     }
-  } finally { delete process.env.OMPT3_EDITION; }
+  } finally {
+    delete process.env.OMPT3_EDITION;
+    delete process.env.OMPT3_SUBAGENT_ALLOWED_MODELS;
+  }
 });

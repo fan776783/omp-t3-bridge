@@ -6,11 +6,28 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
-const { createSubagentPolicy, subagentPolicyArgs } = require('../src/subagent_policy.js');
+const { createSubagentPolicy, bridgeExtensionArgs } = require('../src/subagent_policy.js');
 const { adaptT3ExtensionArgs, GET_COMMANDS_MARKER, MCP_CLIENT_MARKER } = require('../src/extension_compat.js');
 
-test('defaults allow only the three named Flash models, with provider-qualified catalog IDs', () => {
-  const policy = createSubagentPolicy({});
+const strict = {
+  OMPT3_SUBAGENT_ALLOWED_MODELS: 'glm-5.3-flash,gemini-3.8-flash,deepseek-v4.1-flash',
+  OMPT3_SUBAGENT_DISALLOWED_MODELS: 'gpt-*sol*,*opus*,glm-5.3,glm-5.3:*'
+};
+
+test('models are unrestricted unless a list is set', () => {
+  for (const env of [{}, { OMPT3_SUBAGENT_ALLOWED_MODELS: '', OMPT3_SUBAGENT_DISALLOWED_MODELS: ' ' }]) {
+    const policy = createSubagentPolicy(env);
+    assert.equal(policy.active, false);
+    assert.equal(policy.prompt, '');
+    for (const model of ['gpt-6.1-sol', 'stencil/anthropic/claude-opus-5-6', 'stencil/google/gemini-4-neon', undefined]) {
+      assert.equal(policy.checkTool('delegate_task', { target: { model } }), null, model);
+    }
+    assert.equal(policy.checkTool('task', {}), null);
+  }
+});
+
+test('configured lists match provider-qualified catalog IDs', () => {
+  const policy = createSubagentPolicy(strict);
   for (const model of ['glm-5.3-flash', 'openrouter/z-ai/glm-5.3-flash',
     'openrouter/google/gemini-3.8-flash', 'openrouter/deepseek/deepseek-v4.1-flash',
     'OPENROUTER/GOOGLE/GEMINI-3.8-FLASH']) {
@@ -27,7 +44,7 @@ test('defaults allow only the three named Flash models, with provider-qualified 
   }
 });
 
-test('each env list replaces its defaults, globs are anchored, and denial wins', () => {
+test('each list works alone, globs are anchored, and denial wins', () => {
   const policy = createSubagentPolicy({
     OMPT3_SUBAGENT_ALLOWED_MODELS: ' openrouter/google/gemini-*, glm-5.3-flash , glm-5.3-flash ',
     OMPT3_SUBAGENT_DISALLOWED_MODELS: '*pro*,glm-5.3-flash'
@@ -37,19 +54,13 @@ test('each env list replaces its defaults, globs are anchored, and denial wins',
   for (const model of ['other/google/gemini-3.8-flash', 'openrouter/google/gemini-3.8-pro', 'glm-5.3-flash']) {
     assert.match(policy.checkModel(model), /rejected/);
   }
-  const denyOnly = createSubagentPolicy({ OMPT3_SUBAGENT_ALLOWED_MODELS: '' });
+  const denyOnly = createSubagentPolicy({ OMPT3_SUBAGENT_DISALLOWED_MODELS: strict.OMPT3_SUBAGENT_DISALLOWED_MODELS });
   assert.equal(denyOnly.checkModel('new-model'), null);
   assert.match(denyOnly.checkModel('gpt-6.1-sol'), /rejected/);
   assert.match(denyOnly.checkModel('glm-5.3:batch'), /rejected/);
   assert.match(denyOnly.checkModel(null), /inheritance is blocked/);
-  const allowOnly = createSubagentPolicy({ OMPT3_SUBAGENT_DISALLOWED_MODELS: '' });
+  const allowOnly = createSubagentPolicy({ OMPT3_SUBAGENT_ALLOWED_MODELS: strict.OMPT3_SUBAGENT_ALLOWED_MODELS });
   assert.match(allowOnly.checkModel('new-model'), /rejected/);
-  const off = createSubagentPolicy({ OMPT3_SUBAGENT_ALLOWED_MODELS: '', OMPT3_SUBAGENT_DISALLOWED_MODELS: '' });
-  assert.equal(off.active, false);
-  assert.equal(off.checkTool('task', {}), null);
-  assert.equal(off.checkTool('delegate_task', {}), null);
-  assert.equal(off.prompt, '');
-  assert.deepEqual(subagentPolicyArgs(off), []);
 });
 
 test('patterns escape regex punctuation and malformed lists fail instead of disabling restrictions', () => {
@@ -63,7 +74,7 @@ test('patterns escape regex punctuation and malformed lists fail instead of disa
 });
 
 test('tool guard checks T3 aliases, blocks native inheritance, and leaves ordinary tools alone', () => {
-  const policy = createSubagentPolicy({});
+  const policy = createSubagentPolicy(strict);
   for (const name of ['delegate_task', 'mcp__t3-code__delegate_task', 'mcp__t3_code__delegate_task',
     'mcp__t3_code_delegate_task', 'mcp__t3-code_delegate_task']) {
     assert.match(policy.checkTool(name, {}), /target.model explicitly/);
@@ -82,20 +93,28 @@ test('generated extension registers a blocking OMP hook and reads each session e
   const previous = process.env.XDG_CACHE_HOME;
   process.env.XDG_CACHE_HOME = dir;
   try {
-    const args = subagentPolicyArgs(createSubagentPolicy({}));
+    const args = bridgeExtensionArgs(createSubagentPolicy(strict));
     const source = fs.readFileSync(args[1], 'utf8');
     const mtime = fs.statSync(args[1]).mtimeMs;
-    subagentPolicyArgs(createSubagentPolicy({}));
+    bridgeExtensionArgs(createSubagentPolicy(strict));
     assert.equal(fs.statSync(args[1]).mtimeMs, mtime);
-    for (const env of [{}, { OMPT3_SUBAGENT_ALLOWED_MODELS: 'custom-model', OMPT3_SUBAGENT_DISALLOWED_MODELS: '' }]) {
+    for (const [env, model] of [[strict, 'glm-5.3-flash'], [{ OMPT3_SUBAGENT_ALLOWED_MODELS: 'custom-model' }, 'custom-model']]) {
       let hook;
       const context = { process: { env }, pi: { on: (name, fn) => { assert.equal(name, 'tool_call'); hook = fn; } } };
-      vm.runInNewContext(source.replace('export default function', 'function') + '\nompT3SubagentPolicy(pi);', context);
+      vm.runInNewContext(source.replace('export default function', 'function') + '\nompT3Bridge(pi);', context);
       assert.equal(hook({ toolName: 'task', input: {} }).block, true);
-      const model = env.OMPT3_SUBAGENT_ALLOWED_MODELS || 'glm-5.3-flash';
       assert.equal(hook({ toolName: 'mcp__t3_code__delegate_task', input: { target: { model } } }), undefined);
       assert.match(hook({ toolName: 'mcp__t3-code__delegate_task', input: {} }).reason, /target.model/);
     }
+    // Without lists the same extension still feeds /omp tools, but guards nothing.
+    const open = fs.readFileSync(bridgeExtensionArgs(createSubagentPolicy({}))[1], 'utf8');
+    const handlers = {};
+    const widgets = [];
+    vm.runInNewContext(open.replace('export default function', 'function') + '\nompT3Bridge(pi);',
+      { pi: { on: (name, fn) => { handlers[name] = fn; }, getActiveTools: () => ['read', 'mcp__t3-code__delegate_task'] } });
+    assert.equal(handlers.tool_call, undefined);
+    handlers.session_start({}, { ui: { setWidget: (_key, lines) => widgets.push(JSON.parse(lines[0])) } });
+    assert.deepEqual(widgets, [{ tools: ['read'], t3: 1, total: 2 }]);
   } finally {
     if (previous === undefined) delete process.env.XDG_CACHE_HOME;
     else process.env.XDG_CACHE_HOME = previous;
@@ -125,12 +144,12 @@ test('adapted bridge rejects before the MCP call and preserves allowed targets a
   const cachePath = path.join(dir, 'compat.ts');
   fs.writeFileSync(original, bridgeFixture());
   for (const flags of [['--extension', original], ['-e', original], ['--extension=' + original], ['--hook', original], ['--hook=' + original]]) {
-    const adapted = await adaptT3ExtensionArgs(flags, { cachePath, policy: createSubagentPolicy({}) });
+    const adapted = await adaptT3ExtensionArgs(flags, { cachePath, policy: createSubagentPolicy(strict) });
     assert.equal(adapted.extensionPath, cachePath);
     assert.ok(adapted.args.some(arg => arg.endsWith(cachePath)));
   }
   const calls = [];
-  const client = await vm.runInNewContext(fs.readFileSync(cachePath, 'utf8'), { process: { env: {} }, calls });
+  const client = await vm.runInNewContext(fs.readFileSync(cachePath, 'utf8'), { process: { env: strict }, calls });
   for (const params of [{}, { target: {} }, { target: { model: null } }, { target: { model: 'glm-5.3' } }, { target: { model: 'claude-opus' } }]) {
     const result = await client.callTool('delegate_task', params);
     assert.equal(result.isError, true);
@@ -152,7 +171,7 @@ test('enforcement refuses drift, unreadable source and an unwritable cache; skil
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ompt3-policy-drift-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const original = path.join(dir, 'pi-t3-mcp-extension.ts');
-  const options = { cachePath: path.join(dir, 'compat.ts'), policy: createSubagentPolicy({}), log: () => {} };
+  const options = { cachePath: path.join(dir, 'compat.ts'), policy: createSubagentPolicy(strict), log: () => {} };
   await assert.rejects(adaptT3ExtensionArgs(['--extension', original], options), /cannot read T3 extension/);
   for (const source of [GET_COMMANDS_MARKER, MCP_CLIENT_MARKER + MCP_CLIENT_MARKER]) {
     fs.writeFileSync(original, source);

@@ -8,8 +8,6 @@ const { parseArgs } = require('../src/cli.js');
 // The default preset is covered by edition.test.js and delegate-enforcement.test.js.
 process.env.OMPT3_EDITION = 'lite';
 process.env.OMPT3_DELEGATE_TASKS = '0';
-process.env.OMPT3_SUBAGENT_ALLOWED_MODELS = '';
-process.env.OMPT3_SUBAGENT_DISALLOWED_MODELS = '';
 
 test('parseArgs rewrites --mode rpc to --mode rpc-ui', () => {
   const result = parseArgs(['--mode', 'rpc', '--session', 'abc-123']);
@@ -64,8 +62,7 @@ test('parseArgs adds nothing to a --no-tools launch (T3 text-generation shape)',
 });
 
 test('parseArgs refuses --no-tools with an explicit task tool while the model policy is active', () => {
-  delete process.env.OMPT3_SUBAGENT_ALLOWED_MODELS;
-  delete process.env.OMPT3_SUBAGENT_DISALLOWED_MODELS;
+  process.env.OMPT3_SUBAGENT_ALLOWED_MODELS = 'glm-5.3-flash';
   try {
     for (const argv of [
       ['--no-tools', '--tools', 'read,task'],
@@ -80,8 +77,7 @@ test('parseArgs refuses --no-tools with an explicit task tool while the model po
         err.message.includes('Remove `task` from --tools or drop --no-tools'));
     }
   } finally {
-    process.env.OMPT3_SUBAGENT_ALLOWED_MODELS = '';
-    process.env.OMPT3_SUBAGENT_DISALLOWED_MODELS = '';
+    delete process.env.OMPT3_SUBAGENT_ALLOWED_MODELS;
   }
 });
 
